@@ -1121,6 +1121,99 @@ void prefbar_ingest(const unsigned char* buf, long n) {
 }
 
 /* update hook: only touches widgets when something changed */
+/* Value colours, ProsperoEden's palette (PS5_Lichii perf_overlay_text.glsl hud_ink): each item is
+ * coloured by how good its number is. One Label has one TextColor, so the whole item takes the ink. */
+enum ValueInk : int { kInkNone = -1, kInkLabel = 0, kInkValue, kInkGood, kInkWarn, kInkBad };
+constexpr float kInkRgb[5][3] = {
+    {0.55f, 0.62f, 0.73f},   /* label: no reading yet ("--") */
+    {0.93f, 0.96f, 1.00f},   /* value: a number without good/bad (MHz, W, fan) */
+    {0.42f, 0.87f, 0.58f},   /* good */
+    {0.97f, 0.78f, 0.33f},   /* warn */
+    {0.96f, 0.45f, 0.42f},   /* bad */
+};
+int g_row_ink[PREFBAR_ROWS] = {kInkNone, kInkNone, kInkNone, kInkNone, kInkNone, kInkNone, kInkNone,
+                               kInkNone, kInkNone, kInkNone, kInkNone, kInkNone, kInkNone, kInkNone};
+
+/* the first number in s at or after p, and the text right after it; false if none */
+bool ink_number(const char* p, double* out, const char** after) {
+    while (*p && !(*p >= '0' && *p <= '9'))
+        ++p;
+    if (!*p)
+        return false;
+    double v = 0.0;
+    while (*p >= '0' && *p <= '9')
+        v = v * 10.0 + (*p++ - '0');
+    if (*p == '.') {
+        double scale = 0.1;
+        for (++p; *p >= '0' && *p <= '9'; ++p, scale *= 0.1)
+            v += (*p - '0') * scale;
+    }
+    *out = v;
+    *after = p;
+    return true;
+}
+
+bool ink_starts(const char* s, const char* prefix) {
+    while (*prefix)
+        if (*s++ != *prefix++)
+            return false;
+    return true;
+}
+
+/* higher is better (FPS): good at or above g, warn at or above w */
+int ink_high(double v, double g, double w) { return v >= g ? kInkGood : v >= w ? kInkWarn : kInkBad; }
+/* lower is better (ms, %, C): good at or below g, warn at or below w */
+int ink_low(double v, double g, double w) { return v <= g ? kInkGood : v <= w ? kInkWarn : kInkBad; }
+
+/* The ink for one item, from the text prefbar_telemetry.c's build_rows() writes ("FPS 59.6", "FT 16.6ms",
+ * "1%L 48.0", "CPU 45%", "CPU 57C", "CPU 3500MHz", "GPU 54C", "RAM 9100/13000MB", "VRAM 60%", "PWR 118W",
+ * "FAN 13%"). Compact rows ("CPU: 45% | 57C") take the ink of their first figure. */
+int ink_for_text(const char* t) {
+    if (!t || !t[0])
+        return kInkNone;
+    if (std::strstr(t, "--"))
+        return kInkLabel;
+    const bool one_pct_low = ink_starts(t, "1%L");
+    double v = 0.0;
+    const char* unit = nullptr;
+    if (!ink_number(one_pct_low ? t + 3 : t, &v, &unit))
+        return kInkValue;
+    if (ink_starts(t, "FPS"))
+        return ink_high(v, 55.0, 40.0);
+    if (one_pct_low)
+        return ink_high(v, 50.0, 35.0);
+    if (ink_starts(t, "FT"))
+        return ink_low(v, 18.0, 25.0);
+    if (ink_starts(t, "RAM")) {
+        double total = 0.0;
+        const char* rest = nullptr;
+        if (*unit == '/' && ink_number(unit, &total, &rest) && total > 0.0)
+            return ink_low(v * 100.0 / total, 80.0, 92.0);
+        return kInkValue;
+    }
+    if (ink_starts(t, "VRAM"))
+        return ink_low(v, 80.0, 92.0);
+    if (ink_starts(t, "FAN") || ink_starts(t, "PWR"))
+        return kInkValue;
+    if (*unit == '%')                               /* CPU usage */
+        return ink_low(v, 70.0, 90.0);
+    if (*unit == 'C')                               /* CPU / GPU / SoC temperature */
+        return ink_low(v, 75.0, 85.0);
+    return kInkValue;                               /* clocks */
+}
+
+/* set a label's colour only when its ink changes, so steady numbers cost nothing */
+void apply_row_ink(MonoClass* label_class, MonoObject* label, int row, const char* text) {
+    if (!label_class || !label || row < 0 || row >= PREFBAR_ROWS)
+        return;
+    const int ink = ink_for_text(text);
+    if (ink == kInkNone || ink == g_row_ink[row])
+        return;
+    MonoObject* color = create_color(kInkRgb[ink][0], kInkRgb[ink][1], kInkRgb[ink][2], 1.0f);
+    if (color && set_property_object(label_class, label, "TextColor", color))
+        g_row_ink[row] = ink;
+}
+
 void prefbar_draw_text() {
     if (!g_runtime_ready.load())
         return;
@@ -1290,6 +1383,8 @@ void prefbar_draw_text() {
                 labels[i] = nullptr;
             }
         }
+        for (auto& ink : g_row_ink)
+            ink = kInkNone;   /* new labels start in the configured text_color */
         ++g_row_rebuild_count;
         log_line("prefbar: rows built #%d why=0x%x created=%d/%d font=%d corner=%d rows=%d",
                  g_row_rebuild_count, why, created, PREFBAR_ROWS, font_px, corner, rows);
@@ -1324,6 +1419,8 @@ void prefbar_draw_text() {
             (void)set_label_text(shadows[i], text);
         if (set_label_text(labels[i], text))
             ++applied;
+        if (!banner)
+            apply_row_ink(label_class, labels[i], i, text);
 
         if (horizontal && text[0]) {
             float measured = 0.0f;

@@ -1,3 +1,5 @@
+> **danidomi fork (v0.1).** A modified build of [PrefBar by X1NONs](https://github.com/X1NONs/PrefBar), GPL-3.0. Changes: version 0.1, startup notification credits danidomi, colour-coded metric values (FPS, frame time, 1% low, temperatures). Built with the web server off (`PREFBAR_ENABLE_WEB=OFF`). All original credit stays with X1NONs.
+
 <p align="center">
   <img src="Docs/logo.png" alt="PrefBar Logo" width="90%" height="120">
 </p>
